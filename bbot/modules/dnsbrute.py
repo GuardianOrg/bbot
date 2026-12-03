@@ -50,6 +50,8 @@ class dnsbrute(subdomain_enum):
     reject_wildcards = False
     dedup_strategy = "lowest_parent"
     _qsize = 10000
+    # finish() waits out the brute-force budget. The second worker keeps queueing parents found meanwhile.
+    _module_threads = 2
 
     @property
     def has_pending_work(self):
