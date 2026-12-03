@@ -19,6 +19,7 @@ from bbot.core.helpers.dns.resolvers import ResolverPool
 from bbot.modules.dnsbrute import dnsbrute
 from bbot.modules.dnsgen import dnsgen
 from bbot.modules.dnsdepth import dnsdepth
+from bbot.modules.dnscommonsrv import dnscommonsrv
 
 
 class DNSFixture(asyncio.DatagramProtocol):
@@ -448,3 +449,112 @@ async def test_resolver_concurrency_recovers_after_clean_batches_up_to_the_confi
     await batch("mixed", failing=8)  # between 0.5% and 1% holds steady
     assert helper.per_resolver_threads == 50
     assert (helper.concurrency_cuts, helper.concurrency_raises) == (1, 5)
+
+
+async def test_record_lookups_leave_brute_force_concurrency_and_coverage_untouched(bbot_scanner):
+    scan = bbot_scanner("example.com")
+    helper = scan.helpers.dns.brute
+    helper.resolver_file = AsyncMock(return_value="fixture.txt")
+    helper.resolver_pool.selected = ["192.0.2.53:53"]
+    names = [f"_srv{i}._tcp.example.com" for i in range(300)]
+    timeouts = "\n".join(json.dumps({"name": f"{name}.", "error": "TIMEOUT", "resolver": "192.0.2.53:53"})
+                         for name in names)
+    found = json.dumps({"name": f"{names[0]}.", "status": "NOERROR", "resolver": "192.0.2.53:53",
+                        "data": {"answers": [{"name": f"{names[0]}.", "type": "SRV",
+                                              "data": "0 5 389 dc.example.com."}]}})
+    retry_timeouts = timeouts.split("\n", 1)[1]
+    run = AsyncMock(side_effect=[SimpleNamespace(stdout=timeouts),
+                                 SimpleNamespace(stdout=found + "\n" + retry_timeouts),
+                                 SimpleNamespace(stdout="")])
+    module = massdns_module(run, name="dnscommonsrv")
+    answers = [a async for a in helper.lookup(module, "example.com", [n[:-12] for n in names], "SRV")]
+
+    assert answers == [(names[0], "0 5 389 dc.example.com.", "SRV")]
+    # Every unanswered name is retried, and only those, at the fixed lookup concurrency.
+    assert run.await_args_list[1].kwargs["input"] == names
+    assert run.await_args_list[2].kwargs["input"] == names[1:]
+    assert run.await_count == 3  # a pass with no output ends the retries
+    assert {call.args[call.args.index("-s") + 1] for call in run.await_args_list} == {10}
+    # 100% transport errors on lookups neither cut brute-force concurrency nor count as its coverage or health.
+    assert helper.per_resolver_threads == helper.max_per_resolver_threads == 50
+    assert helper.concurrency_cuts == helper.concurrency_raises == 0
+    metrics = helper.resolver_metrics()
+    assert metrics["transport_failures"] == metrics["unanswered_queries"] == metrics["answered"] == 0
+    assert metrics["resolvers"] == {} and helper.transport_retries == 0
+    assert not helper.unanswered and not helper.silent_domains
+
+
+async def test_stalled_record_lookup_is_not_a_brute_force_stall(bbot_scanner):
+    scan = bbot_scanner("example.com")
+    helper = scan.helpers.dns.brute
+    helper.resolver_file = AsyncMock(return_value="fixture.txt")
+    run = AsyncMock(side_effect=asyncio.TimeoutError)
+    module = massdns_module(run, name="dnscommonsrv")
+    assert [a async for a in helper.lookup(module, "example.com", ["_ldap._tcp"], "SRV")] == []
+    assert run.await_count == 1 + helper.transport_retry_passes
+    assert helper.stalls == 0 and not helper.unanswered
+
+
+async def test_brute_force_first_pass_runs_while_record_lookups_fill_their_own_slots(bbot_scanner):
+    scan = bbot_scanner("example.com")
+    helper = scan.helpers.dns.brute
+    helper.resolver_file = AsyncMock(return_value="fixture.txt")
+    release = asyncio.Event()
+    active = peak = 0
+
+    async def slow_lookup(*args, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await release.wait()
+            return SimpleNamespace(stdout='{"name":"_ldap._tcp.example.com.","status":"NXDOMAIN"}')
+        finally:
+            active -= 1
+
+    lookups = massdns_module(slow_lookup, name="dnscommonsrv")
+    waiting = [asyncio.create_task(_drain(helper.lookup(lookups, "example.com", ["_ldap._tcp"], "SRV")))
+               for _ in range(helper.parallel_batches + 3)]
+    await asyncio.sleep(0.05)
+    fast = AsyncMock(return_value=SimpleNamespace(stdout='{"name":"api.example.com.","status":"NXDOMAIN"}'))
+    # More blocked lookups than brute-force slots: brute force still gets every slot it has.
+    await asyncio.wait_for(asyncio.gather(*(
+        _drain(helper._massdns(massdns_module(fast), "example.com", ["api"], "A", timeout=1))
+        for _ in range(helper.parallel_batches))), 1)
+    assert fast.await_count == helper.parallel_batches
+    assert peak == 2  # lookups stay bounded by their own small pool
+    release.set()
+    await asyncio.gather(*waiting)
+    assert active == 0
+
+
+async def test_common_srv_records_are_found_without_touching_brute_force_state(bbot_scanner):
+    scan = bbot_scanner("example.com", modules=["dnscommonsrv"])
+    helper = scan.helpers.dns.brute
+    helper.resolver_file = AsyncMock(return_value="fixture.txt")
+    helper.resolver_pool.selected = ["192.0.2.53:53"]
+    module = dnscommonsrv(scan)
+    module._name = "dnscommonsrv"
+    await module.setup()
+    module.emit_event = AsyncMock()
+    srv = "_ldap._tcp.example.com"
+
+    async def run_process_live(*command, input=None, **kwargs):
+        for name in input:
+            if name == srv:
+                yield json.dumps({"name": f"{srv}.", "status": "NOERROR", "resolver": "192.0.2.53:53",
+                                  "data": {"answers": [{"name": f"{srv}.", "type": "SRV",
+                                                        "data": "0 5 389 dc.example.com."}]}})
+            else:
+                yield json.dumps({"name": f"{name}.", "error": "TIMEOUT", "resolver": "192.0.2.53:53"})
+
+    module.run_process_live = run_process_live
+    await module.handle_event(scan.make_event("example.com", "DNS_NAME", parent=scan.root_event))
+    emitted = [call.args[:2] for call in module.emit_event.await_args_list]
+    assert emitted == [({"host": srv, "type": "SRV", "answer": "0 5 389 dc.example.com."}, "RAW_DNS_RECORD"),
+                       ("dc.example.com", "DNS_NAME")]
+    assert helper.per_resolver_threads == 50 and helper.transport_failures == 0 and not helper.unanswered
+
+
+async def _drain(generator):
+    return [item async for item in generator]

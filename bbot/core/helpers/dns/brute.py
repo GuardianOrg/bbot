@@ -66,6 +66,10 @@ RETRY_MIN_PER_RESOLVER = 5
 # Retry passes in flight per first-pass slot. A retry pass mostly waits out massdns' intervals on a few names at
 # reduced concurrency (at most half, down to RETRY_MIN_PER_RESOLVER), so several overlap without adding load.
 RETRY_SLOTS_PER_BATCH = 8
+# Record lookups other than brute force (e.g. common SRV names per host) run in their own massdns slots at a fixed
+# per-resolver concurrency. They never wait on dnsbrute's slots, tune its concurrency or count in its coverage.
+LOOKUP_SLOTS = 2
+LOOKUP_PER_RESOLVER = 10
 
 
 class DNSBrute:
@@ -113,6 +117,7 @@ class DNSBrute:
         # them are kept in ``unanswered`` as (name, rdtype) so callers never count them as checked.
         self.transport_retry_passes = int(self.dns_config.get("brute_transport_retry_passes", 3))
         self._retry_lock = None
+        self._lookup_lock = None
         if not 0 <= self.transport_retry_passes <= 5:
             raise ValueError("dns.brute_transport_retry_passes must be 0..5")
         self.unanswered = set()
@@ -185,6 +190,12 @@ class DNSBrute:
         if self._retry_lock is None:
             self._retry_lock = asyncio.Semaphore(self.parallel_batches * RETRY_SLOTS_PER_BATCH)
         return self._retry_lock
+
+    @property
+    def lookup_lock(self):
+        if self._lookup_lock is None:
+            self._lookup_lock = asyncio.Semaphore(LOOKUP_SLOTS)
+        return self._lookup_lock
 
     def remaining_candidates(self, module):
         if self.max_candidates == 0:
@@ -440,24 +451,8 @@ class DNSBrute:
             "resolver": "168.215.165.186:53"
         }
         """
-        resolver_file = await self.resolver_file()
-        command = (
-            str(self.parent_helper.tools_dir / "massdns"),
-            "-r",
-            resolver_file,
-            "-s",
-            min(self.max_resolvers, max(1, len(self.resolver_pool.selected)) * self.per_resolver_threads),
-            "-t",
-            rdtype,
-            "-o",
-            "Je",
-            "-c",
-            3,
-            "--verify-ip",
-            "-q",
-        )
+        command = await self._massdns_command(rdtype, self.per_resolver_threads)
         subdomains = [f"{prefix}.{domain}" if domain else prefix for prefix in subdomains]
-        hosts_yielded = set()
         requested = set(subdomains)
         resolvers = max(1, len(self.resolver_pool.selected))
         started = time.monotonic()
@@ -520,6 +515,56 @@ class DNSBrute:
         self.transport_retry_failures += sum(name in retried for name in unanswered)
         self.transport_unretried += sum(name in failed and name not in retried for name in unanswered)
         self._leave_unanswered(unanswered, rdtype)
+        for answer in self._answers(output, domain, rdtype):
+            yield answer
+
+    async def lookup(self, module, domain, prefixes, rdtype):
+        """Query ``prefixes`` beneath ``domain`` for a record lookup that is not brute force, e.g. common SRV names.
+
+        Runs use the validated resolvers in ``LOOKUP_SLOTS`` separate slots at a fixed per-resolver concurrency, with
+        the same bounded retry passes. They leave dnsbrute's slots, adaptive concurrency, coverage and resolver
+        metrics untouched, so a backlog of lookups cannot slow brute force or mark its words unanswered.
+        """
+        command = await self._massdns_command(rdtype, min(LOOKUP_PER_RESOLVER, self.max_per_resolver_threads))
+        names = list(dict.fromkeys(f"{prefix}.{domain}" if domain else prefix for prefix in prefixes))
+        answered = set()
+        output = []
+        async with self.lookup_lock:
+            pending = names
+            for retry_pass in range(self.transport_retry_passes + 1):
+                run = command if not retry_pass else command + ["-i", 500 << retry_pass, "--retry", "REFUSED"]
+                lines, stalled = await self._run_massdns(module, run, pending, None, count_stall=False)
+                failures, _ = self._read_massdns_pass(lines, set(pending), answered, count=False)
+                output.extend(lines)
+                if stalled:
+                    # A killed process never reported the names it had not finished.
+                    failures += pending
+                pending = [name for name in dict.fromkeys(failures) if name not in answered]
+                if not pending or (not lines and not stalled):
+                    break
+        for answer in self._answers(output, domain, rdtype):
+            yield answer
+
+    async def _massdns_command(self, rdtype, per_resolver):
+        resolver_file = await self.resolver_file()
+        return [
+            str(self.parent_helper.tools_dir / "massdns"),
+            "-r",
+            resolver_file,
+            "-s",
+            min(self.max_resolvers, max(1, len(self.resolver_pool.selected)) * per_resolver),
+            "-t",
+            rdtype,
+            "-o",
+            "Je",
+            "-c",
+            3,
+            "--verify-ip",
+            "-q",
+        ]
+
+    def _answers(self, output, domain, rdtype):
+        hosts_yielded = set()
         for line in output:
             try:
                 j = json.loads(line)
@@ -573,11 +618,11 @@ class DNSBrute:
                 break
         return retry_names
 
-    async def _run_massdns(self, module, command, names, timeout):
+    async def _run_massdns(self, module, command, names, timeout, count_stall=True):
         """Run massdns over ``names``; return its output lines and whether it was killed as stalled.
 
         massdns is killed after ``stall_timeout`` seconds without output (or at ``timeout``), so a hung
-        process costs a bounded wait. The lines it wrote before that are kept.
+        process costs a bounded wait. The lines it wrote before that are kept. Only brute-force stalls count.
         """
         idle = self.stall_timeout if timeout is None else min(self.stall_timeout, timeout)
         if os.environ.get("BBOT_THREADED_COMMANDS") == "1":
@@ -590,7 +635,7 @@ class DNSBrute:
             ):
                 lines.append(line)
         except asyncio.TimeoutError:
-            self.stalls += 1
+            self.stalls += count_stall
             self.log.warning(
                 f"massdns gave no output for {idle:.0f}s and was killed; {len(names) - len(lines):,} of "
                 f"{len(names):,} names may be unanswered"
@@ -602,11 +647,12 @@ class DNSBrute:
         self.unanswered_queries += len(names)
         self.unanswered.update((name, rdtype) for name in names)
 
-    def _read_massdns_pass(self, lines, requested, answered, first=True, servfails=None):
+    def _read_massdns_pass(self, lines, requested, answered, first=True, servfails=None, count=True):
         """Record the names one massdns run answered; return its unanswered names and refusal count.
 
         Any response code is an answer except REFUSED and SERVFAIL, which resolvers send when shedding load.
-        ``servfails`` collects, per name, the resolvers that answered it SERVFAIL.
+        ``servfails`` collects, per name, the resolvers that answered it SERVFAIL. Without ``count`` the
+        resolver and response-code counters stay as they are.
         """
         failures = []
         refused = 0
@@ -619,17 +665,18 @@ class DNSBrute:
             address = str(record.get("resolver") or "").rsplit(":", 1)[0]
             if record.get("error") or status in ("", "REFUSED", "SERVFAIL"):
                 failures.append(name)
-                if address:
+                if address and count:
                     self.resolver_failures[address] += 1
                 refused += status in ("REFUSED", "SERVFAIL")
                 if status == "SERVFAIL" and address and servfails is not None:
                     servfails.setdefault(name, set()).add(address)
-                if status and first:
+                if status and first and count:
                     self.response_status[status] += 1
             elif name not in answered:
                 answered.add(name)
-                self.response_status[status] += 1
-                if address:
+                if count:
+                    self.response_status[status] += 1
+                if address and count:
                     self.resolver_answers[address] += 1
         return failures, refused
 
