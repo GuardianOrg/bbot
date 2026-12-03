@@ -126,12 +126,16 @@ class DNSBrute:
         if not 1 <= self.stall_timeout <= 3600:
             raise ValueError("dns.brute_stall_timeout must be 1..3600 seconds")
         self.stalls = 0
-        # Final response codes of brute-forced names; REFUSED after massdns' own retries signals rate limiting.
+        # First-pass response codes of brute-forced names; REFUSED or SERVFAIL after massdns' own retries signals
+        # rate limiting (public resolvers answer SERVFAIL when they shed load).
         self.response_status = Counter()
-        # Per resolver address: responses that answered a name, and responses that did not (REFUSED, or a
-        # SERVFAIL massdns gave up on). Timeouts name no resolver.
+        # Per resolver address: responses that answered a name, and responses that did not (REFUSED or
+        # SERVFAIL). Timeouts name no resolver.
         self.resolver_answers = Counter()
         self.resolver_failures = Counter()
+        # Names whose every pass ended in SERVFAIL from at least two different resolvers: a broken zone (a lame
+        # delegation answers SERVFAIL everywhere), not load, so they count as checked instead of stalling coverage.
+        self.servfail_consistent = 0
         self.started = None
         self._resolver_lock = asyncio.Lock()
         self.max_candidates = int(self.dns_config.get("brute_max_candidates", 400000))
@@ -229,6 +233,7 @@ class DNSBrute:
             "massdns_stalls": self.stalls,
             "silent_domains": len(self.silent_domains),
             "servfail": self.response_status["SERVFAIL"],
+            "servfail_consistent": self.servfail_consistent,
             "refused": self.response_status["REFUSED"],
             "answered": sum(self.response_status.values()),
             "concurrency_cuts": self.concurrency_cuts,
@@ -464,7 +469,8 @@ class DNSBrute:
                 self._leave_unanswered(subdomains, rdtype)
                 raise DNSError("massdns failed to execute; DNS discovery results are incomplete")
             answered = set()
-            failures, refused = self._read_massdns_pass(output, requested, answered)
+            servfails = {}
+            failures, refused = self._read_massdns_pass(output, requested, answered, servfails=servfails)
             if stalled:
                 # A killed process never reported the names it had not finished.
                 failures += [name for name in subdomains if name not in answered]
@@ -480,7 +486,8 @@ class DNSBrute:
         retried = set()
         if silent:
             probe = retry_names[:SILENT_PROBE_NAMES]
-            await self._retry_passes(module, command, probe, answered, retried, output, resolvers, timeout, started)
+            await self._retry_passes(module, command, probe, answered, retried, output, resolvers, timeout, started,
+                                     servfails)
             if any(name in answered for name in probe):
                 silent = False
                 retry_names = [name for name in retry_names if name not in answered]
@@ -489,7 +496,7 @@ class DNSBrute:
                 self.log.info(f"DNS beneath {domain} answered none of {len(retry_names):,} names, "
                               f"{len(probe)} of them retried; not brute-forcing it further")
                 retry_names = []
-        # Timeouts and refusals both mean the resolvers are shedding load; a silent zone does not.
+        # Timeouts, refusals and server failures all mean the resolvers are shedding load; a silent zone does not.
         pressure = len(retry_names)
         if silent:
             pass
@@ -497,7 +504,7 @@ class DNSBrute:
             self.per_resolver_threads = max(5, self.per_resolver_threads // 2)
             self.concurrency_cuts += 1
             self.log.info(
-                f"DNS initial transport errors: {len(retry_names)}, refusals: {refused}; reducing per-resolver concurrency to {self.per_resolver_threads}"
+                f"DNS initial transport errors: {len(retry_names)}, refusals and server failures: {refused}; reducing per-resolver concurrency to {self.per_resolver_threads}"
             )
         elif (pressure <= len(subdomains) // 200
               and self.per_resolver_threads < self.max_per_resolver_threads):
@@ -505,7 +512,10 @@ class DNSBrute:
             self.per_resolver_threads = min(self.max_per_resolver_threads, self.per_resolver_threads + 5)
             self.concurrency_raises += 1
         await self._retry_passes(module, command, retry_names, answered, retried, output, resolvers, timeout,
-                                 started)
+                                 started, servfails)
+        consistent = [name for name in subdomains if name not in answered and len(servfails.get(name, ())) >= 2]
+        answered.update(consistent)
+        self.servfail_consistent += len(consistent)
         unanswered = [name for name in subdomains if name not in answered]
         failed = set(failures)
         self.transport_retry_failures += sum(name in retried for name in unanswered)
@@ -534,11 +544,12 @@ class DNSBrute:
                             yield hostname, data, answer_type
 
     async def _retry_passes(self, module, command, retry_names, answered, retried, output, resolvers, timeout,
-                            started):
+                            started, servfails=None):
         """Retry unanswered names in bounded passes, each with half the concurrency (at least
-        ``RETRY_MIN_PER_RESOLVER`` per resolver) and twice massdns' wait between tries of the previous one. Retry
-        passes accept SERVFAIL as an answer; only REFUSED (a resolver shedding load) is retried inside massdns.
-        Returns the names still unanswered."""
+        ``RETRY_MIN_PER_RESOLVER`` per resolver) and twice massdns' wait between tries of the previous one. Only REFUSED
+        is retried inside massdns; a name still REFUSED or SERVFAIL after the last pass stays unanswered, so a
+        throttled resolver never marks a word as checked, unless two different resolvers answered it SERVFAIL (a
+        broken zone). Zones that fail every name stop as silent domains. Returns the names still unanswered."""
         floor = min(RETRY_MIN_PER_RESOLVER, self.max_per_resolver_threads)
         for retry_pass in range(1, self.transport_retry_passes + 1):
             if not retry_names:
@@ -555,9 +566,11 @@ class DNSBrute:
                 retry_output, stalled = await self._run_massdns(module, retry_command, retry_names, remaining)
             self.transport_retries += len(retry_names)
             retried.update(retry_names)
-            self._read_massdns_pass(retry_output, set(retry_names), answered, first=False)
+            self._read_massdns_pass(retry_output, set(retry_names), answered, first=False, servfails=servfails)
             output.extend(retry_output)
-            retry_names = [name for name in retry_names if name not in answered]
+            # Two resolvers answering SERVFAIL is the zone failing the name, not load: more passes cannot change it.
+            retry_names = [name for name in retry_names
+                           if name not in answered and len((servfails or {}).get(name, ())) < 2]
             if not retry_output and not stalled:
                 self.log.warning("massdns transport retry produced no output; its names stay unanswered")
                 break
@@ -592,10 +605,11 @@ class DNSBrute:
         self.unanswered_queries += len(names)
         self.unanswered.update((name, rdtype) for name in names)
 
-    def _read_massdns_pass(self, lines, requested, answered, first=True):
+    def _read_massdns_pass(self, lines, requested, answered, first=True, servfails=None):
         """Record the names one massdns run answered; return its unanswered names and refusal count.
 
-        Any response code is an answer except REFUSED, which a resolver sends when shedding load.
+        Any response code is an answer except REFUSED and SERVFAIL, which resolvers send when shedding load.
+        ``servfails`` collects, per name, the resolvers that answered it SERVFAIL.
         """
         failures = []
         refused = 0
@@ -606,11 +620,13 @@ class DNSBrute:
                 continue
             status = str(record.get("status") or "").upper()
             address = str(record.get("resolver") or "").rsplit(":", 1)[0]
-            if record.get("error") or status in ("", "REFUSED"):
+            if record.get("error") or status in ("", "REFUSED", "SERVFAIL"):
                 failures.append(name)
                 if address:
                     self.resolver_failures[address] += 1
-                refused += status == "REFUSED"
+                refused += status in ("REFUSED", "SERVFAIL")
+                if status == "SERVFAIL" and address and servfails is not None:
+                    servfails.setdefault(name, set()).add(address)
                 if status and first:
                     self.response_status[status] += 1
             elif name not in answered:
