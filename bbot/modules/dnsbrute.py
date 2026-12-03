@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from bbot.errors import WordlistError
-from bbot.modules.dnsbrute_queue import DNSBruteQueue
+from bbot.modules.dnsbrute_queue import DNSBruteQueue, MAX_HOLES_PER_PARENT, MAX_HOLES_PER_SCAN
 from bbot.modules.templates.subdomain_enum import subdomain_enum
 
 # Fair batches in flight per massdns first-pass slot (dns.brute_parallel_batches).
@@ -42,9 +42,9 @@ class dnsbrute(subdomain_enum):
         "max_depth": "How many subdomains deep to brute force, i.e. 5.4.3.2.1.evilcorp.com",
         "dns_batch_size": "Maximum labels across all parents in one fair scheduling round",
         "max_batch_parents": "Maximum parents sharing one scheduling round",
-        "resume_file": "JSON of an earlier run's coverage; its parents continue after the words it already checked",
+        "resume_file": "JSON coverage receipt; retries unresolved words and continues after the submitted frontier",
         "resume_only": "Brute-force only the parents named in resume_file",
-        "coverage_file": "Where to write words checked per parent, the wordlist hash and resolver metrics as JSON",
+        "coverage_file": "Where to write answered prefix, submitted frontier, unresolved words and resolver metrics as JSON",
     }
     deps_common = ["massdns"]
     reject_wildcards = False
@@ -94,8 +94,12 @@ class dnsbrute(subdomain_enum):
         self.child_words = int(self.config.get("child_words", 1000))
         self.dns_batch_size = int(self.config.get("dns_batch_size", 5000))
         self.max_batch_parents = int(self.config.get("max_batch_parents", 5))
-        if (self.max_words <= 0 or self.child_words <= 0 or not 0 < self.dns_batch_size <= 5000
-                or not 0 < self.max_batch_parents <= 10):
+        if (
+            self.max_words <= 0
+            or self.child_words <= 0
+            or not 0 < self.dns_batch_size <= 5000
+            or not 0 < self.max_batch_parents <= 10
+        ):
             raise ValueError("dnsbrute word and batch limits must be positive and within bounds")
         self.emitted_hosts = set()
         self.worker_task = None
@@ -120,19 +124,51 @@ class dnsbrute(subdomain_enum):
         self.coverage_file = str(self.config.get("coverage_file") or "")
         self.coverage_written = 0.0
         self.resume_only = bool(self.config.get("resume_only", False))
-        self.resume_parents, self.resume_matched = {}, False
+        self.resume_parents, self.resume_sparse, self.resume_matched = {}, {}, False
         self.skipped_parents = {}
         self.resume_checked = False
         resume_file = str(self.config.get("resume_file") or "")
         if resume_file:
             resume = json.loads(Path(resume_file).read_text())
             self.resume_matched = resume.get("wordlist_sha256") == self.wordlist_sha256
+            if self.resume_matched and resume.get("sparse_overflow"):
+                return False, "dnsbrute resume receipt has sparse overflow"
+            sparse_parents = resume.get("sparse", {})
+            if self.resume_matched and not isinstance(sparse_parents, dict):
+                return False, "dnsbrute resume receipt has invalid sparse parent map"
+            total_holes = 0
             for parent, entry in (resume.get("parents") or {}).items():
                 offset, limit = (list(entry) + [None])[:2]
-                self.resume_parents[str(parent).lower().rstrip(".")] = (
-                    int(offset) if self.resume_matched else 0, int(limit) if limit else None)
+                parent = str(parent).lower().rstrip(".")
+                self.resume_parents[parent] = (
+                    int(offset) if self.resume_matched else 0,
+                    int(limit) if limit else None,
+                )
+                if self.resume_matched and parent in sparse_parents:
+                    try:
+                        sparse = sparse_parents[parent]
+                        frontier, holes = sparse["frontier"], sparse["holes"]
+                        if (
+                            type(frontier) is not int
+                            or type(holes) is not list
+                            or len(holes) > MAX_HOLES_PER_PARENT
+                            or any(type(hole) is not int or hole < 0 or hole >= frontier for hole in holes)
+                            or holes != sorted(set(holes))
+                            or frontier > self.wordlist_size
+                            or (limit and frontier > int(limit))
+                            or int(offset) != (holes[0] if holes else frontier)
+                        ):
+                            raise ValueError("invalid sparse cursor")
+                    except (KeyError, TypeError, ValueError):
+                        return False, f"dnsbrute resume receipt has invalid sparse cursor for {parent}"
+                    self.resume_sparse[parent] = (frontier, holes)
+                    total_holes += len(holes)
+            if total_holes > MAX_HOLES_PER_SCAN:
+                return False, "dnsbrute resume receipt exceeds sparse hole limit"
             if not self.resume_matched:
-                self.warning("dnsbrute resume file was made with a different wordlist; its parents start from the first word")
+                self.warning(
+                    "dnsbrute resume file was made with a different wordlist; its parents start from the first word"
+                )
         if self.resume_only and not self.resume_parents:
             return False, "resume_only needs a resume_file naming parents"
         return await super().setup()
@@ -142,9 +178,13 @@ class dnsbrute(subdomain_enum):
         query = self.make_query(event)
         if accepted:
             self.skipped_parents.pop(query, None)
-        elif (query in self.resume_parents and query not in self.queue.positions
-              and not (self.helpers.dns.brute.deadline is not None
-                       and time.monotonic() >= self.helpers.dns.brute.deadline)):
+        elif (
+            query in self.resume_parents
+            and query not in self.queue.positions
+            and not (
+                self.helpers.dns.brute.deadline is not None and time.monotonic() >= self.helpers.dns.brute.deadline
+            )
+        ):
             # A parent a resumed run was asked to continue but never brute-forces is reported, so whoever
             # planned it does not ask again.
             self.skipped_parents[query] = reason
@@ -168,7 +208,9 @@ class dnsbrute(subdomain_enum):
             if query not in self.resume_parents:
                 return False, "not a parent this resumed run continues"
             return True, ""
-        if "unresolved" in event.tags or ("wildcard-child" in event.tags and "wildcard-dns-verified" not in event.tags):
+        if "unresolved" in event.tags or (
+            "wildcard-child" in event.tags and "wildcard-dns-verified" not in event.tags
+        ):
             return False, "host has no independently validated DNS name"
 
         # limit brute force depth
@@ -193,7 +235,8 @@ class dnsbrute(subdomain_enum):
         start, resumed_limit = self.resume_parents.get(query, (0, None))
         if resumed_limit:
             limit = min(limit, resumed_limit)
-        added = self.queue.add(query, event, limit=limit, start=start)
+        frontier, holes = self.resume_sparse.get(query, (start, ()))
+        added = self.queue.add(query, event, limit=limit, start=start, frontier=frontier, holes=holes)
         if added:
             self.info(f"Queued {query} for ranked DNS discovery (source: {event.data})")
         if added and (self.worker_task is None or self.worker_task.done()):
@@ -211,7 +254,6 @@ class dnsbrute(subdomain_enum):
         wildcard_before = brute.wildcard_candidates[query]
         results = await asyncio.gather(*(brute(self, query, words, type=kind) for kind in ("A", "AAAA")))
         limited = query in brute.wildcard_domains
-        answered = None
         if limited:
             checked = brute.wildcard_candidates[query] - wildcard_before
         else:
@@ -224,14 +266,14 @@ class dnsbrute(subdomain_enum):
                     break
                 checked += 1
             # A word is covered only when every query for it got a DNS answer.
-            answered = checked
+            unanswered = []
             for index, word in enumerate(words[:checked]):
                 keys = [(f"{word}.{query}", kind) for kind in ("A", "AAAA")]
-                if answered == checked and any(key in brute.unanswered for key in keys):
-                    answered = index
+                if any(key in brute.unanswered for key in keys):
+                    unanswered.append(start + index)
                 brute.unanswered.difference_update(keys)
         names = list(dict.fromkeys(host for group in results for host in group))
-        return reservation, names, limited, checked, answered
+        return reservation, names, limited, checked, unanswered if not limited else ()
 
     async def _run_queue(self):
         """Run fair batches, several at once: a batch's last parents wait out their retry passes while the
@@ -244,8 +286,11 @@ class dnsbrute(subdomain_enum):
         try:
             while (self.queue or in_flight) and time.monotonic() < brute.deadline:
                 reserved = False
-                while (self.queue and len(in_flight) < brute.parallel_batches * BATCHES_PER_SLOT
-                       and time.monotonic() < brute.deadline):
+                while (
+                    self.queue
+                    and len(in_flight) < brute.parallel_batches * BATCHES_PER_SLOT
+                    and time.monotonic() < brute.deadline
+                ):
                     remaining = brute.remaining_candidates(self)
                     # When a query count limit is configured, A and AAAA count
                     # separately. Never reserve words that cannot be sent as both.
@@ -284,8 +329,7 @@ class dnsbrute(subdomain_enum):
                         self.warning(f"DNS batch failed while stopping: {error}")
 
     async def _query_batch(self, reservations):
-        outcomes = await asyncio.gather(*(self._query_parent(entry) for entry in reservations),
-                                        return_exceptions=True)
+        outcomes = await asyncio.gather(*(self._query_parent(entry) for entry in reservations), return_exceptions=True)
         return reservations, outcomes
 
     async def _finish_batch(self, reservations, outcomes):
@@ -296,7 +340,7 @@ class dnsbrute(subdomain_enum):
                 self.queue.retry(reservation)
                 failed = outcome
                 continue
-            _entry, names, limited, checked, answered = outcome
+            _entry, names, limited, checked, unanswered = outcome
             if time.monotonic() >= brute.deadline:
                 self.queue.retry(reservation)
                 continue
@@ -306,15 +350,18 @@ class dnsbrute(subdomain_enum):
                 self.queue.stop(parent)
                 self.skipped_parents[parent] = (
                     f"DNS answered none of {brute.silent_domains[parent]:,} queries beneath it, retries included, "
-                    "while other parents were answered")
-            self.queue.complete(reservation, limited=limited, checked=checked, answered=answered)
+                    "while other parents were answered"
+                )
+            self.queue.complete(reservation, limited=limited, checked=checked, unanswered=unanswered)
             event = reservation[3]
             for hostname in names:
                 if hostname in self.emitted_hosts:
                     continue
                 self.emitted_hosts.add(hostname)
                 await self.emit_event(
-                    hostname, "DNS_NAME", parent=event,
+                    hostname,
+                    "DNS_NAME",
+                    parent=event,
                     context=f'{{module}} checked ranked DNS words beneath "{reservation[0]}" and found {{event.type}}: {{event.data}}',
                 )
         if failed is not None:
@@ -386,8 +433,15 @@ class dnsbrute(subdomain_enum):
             "resume_matched": self.resume_matched,
             # Per parent: words checked (every word before it got a DNS answer), words it may check,
             # and whether wildcard DNS stopped it early.
-            "parents": {parent: [self.queue.covered[parent], self.queue.limits[parent], parent in self.queue.limited]
-                        for parent in sorted(self.queue.positions)},
+            "parents": {
+                parent: [self.queue.covered[parent], self.queue.limits[parent], parent in self.queue.limited]
+                for parent in sorted(self.queue.positions)
+            },
+            "sparse": {
+                parent: {"frontier": self.queue.frontiers[parent], "holes": sorted(self.queue.holes[parent])}
+                for parent in sorted(self.queue.positions)
+            },
+            "sparse_overflow": sorted(self.queue.sparse_overflow),
             # Resumed parents dnsbrute rejected (NXDOMAIN, out of scope, wildcard placeholder) and why.
             "skipped_parents": dict(sorted(self.skipped_parents.items())),
             "queries": metrics.get("queries", 0),
@@ -410,9 +464,11 @@ class dnsbrute(subdomain_enum):
         self.info(f"DNS discovery metrics: {self.helpers.dns.brute.metrics()}")
         positions = sorted(self.queue.covered.values())
         if positions:
-            self.info(f"Ranked DNS coverage: {len(positions)} parents; words checked per parent min/median/max "
-                      f"{positions[0]}/{positions[len(positions) // 2]}/{positions[-1]}; "
-                      f"wildcard-limited parents {len(self.queue.limited)}")
+            self.info(
+                f"Ranked DNS coverage: {len(positions)} parents; words checked per parent min/median/max "
+                f"{positions[0]}/{positions[len(positions) // 2]}/{positions[-1]}; "
+                f"wildcard-limited parents {len(self.queue.limited)}"
+            )
         helper = self.helpers.dns.brute
         self.info(
             f"DNS resolver metrics: {len(helper.resolver_pool.selected)} validated, "

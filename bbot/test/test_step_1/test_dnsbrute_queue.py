@@ -125,3 +125,73 @@ def test_dnsbrute_background_brute_force_counts_as_pending_work():
         assert module.has_pending_work is False
 
     asyncio.run(check())
+
+
+def test_sparse_resume_retries_hole_once_then_continues_unasked_suffix():
+    queue = DNSBruteQueue(10)
+    queue.add("example.com", object(), limit=10, start=1, frontier=5, holes=[1, 3])
+    seen = []
+    while queue:
+        reservation = queue.reserve(10, 1)[0]
+        seen.append(reservation[1:3])
+        queue.complete(reservation, unanswered=[1] if reservation[1] == 1 else [])
+    assert seen == [(1, 2), (3, 4), (5, 10)]
+    assert queue.frontiers["example.com"] == 10
+    assert queue.holes["example.com"] == {1}
+    assert queue.covered["example.com"] == 1
+    assert not queue.sparse_overflow
+
+    later = DNSBruteQueue(10)
+    later.add("example.com", object(), limit=10, start=1, frontier=10, holes=[1])
+    retry = later.reserve(10, 1)[0]
+    assert retry[1:3] == (1, 2)
+    later.complete(retry)
+    assert later.covered["example.com"] == 10
+    assert not later
+
+
+def test_sparse_hole_overflow_stops_without_advancing_cursor():
+    queue = DNSBruteQueue(100)
+    queue.add("example.com", object())
+    reservation = queue.reserve(100, 1)[0]
+    queue.complete(reservation, unanswered=range(65))
+    assert queue.sparse_overflow == {"example.com"}
+    assert queue.frontiers["example.com"] == 0
+    assert queue.covered["example.com"] == 0
+    assert not queue
+
+
+def test_sparse_scan_wide_cap_and_wildcard_retry_do_not_infer_answers():
+    queue = DNSBruteQueue(100)
+    for index in range(64):
+        queue.add(f"p{index}.example.com", object(), frontier=64, holes=list(range(64)))
+    assert queue.hole_count == 4096
+    wildcard = queue.reserve(1, 1)[0]
+    queue.complete(wildcard, limited=True, checked=1)
+    assert queue.hole_count == 4096
+    assert queue.covered[wildcard[0]] == 0
+
+    queue.add("overflow.example.com", object())
+    reservations = queue.reserve(100, 65)
+    reservation = next(item for item in reservations if item[0] == "overflow.example.com")
+    queue.complete(reservation, unanswered=[0])
+    assert queue.sparse_overflow == {"overflow.example.com"}
+    assert queue.frontiers["overflow.example.com"] == 0
+
+
+def test_unsubmitted_or_wildcard_limited_hole_stays_unanswered():
+    unsubmitted = DNSBruteQueue(10)
+    unsubmitted.add("example.com", object(), frontier=5, holes=[1])
+    reservation = unsubmitted.reserve(10, 1)[0]
+    unsubmitted.complete(reservation, checked=0)
+    assert unsubmitted.holes["example.com"] == {1}
+    assert unsubmitted.covered["example.com"] == 1
+    assert unsubmitted.frontiers["example.com"] == 5
+
+    wildcard = DNSBruteQueue(10)
+    wildcard.add("example.com", object(), frontier=5, holes=[1])
+    reservation = wildcard.reserve(10, 1)[0]
+    wildcard.complete(reservation, checked=1, limited=True)
+    assert wildcard.holes["example.com"] == {1}
+    assert wildcard.covered["example.com"] == 1
+    assert wildcard.frontiers["example.com"] == 5

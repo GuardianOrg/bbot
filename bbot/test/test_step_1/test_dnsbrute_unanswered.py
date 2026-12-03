@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 from types import SimpleNamespace
@@ -62,15 +63,39 @@ with open(here / "runs.log", "a") as log:
 """
 
 
-def install_fake_massdns(scan, tmp_path, never=(), late=(), found=(), hang=False, refused=(), silent=(), retry_wait=0,
-                         servfail_late=(), servfail_one=(), servfail_any=(), servfail_twice=()):
+def install_fake_massdns(
+    scan,
+    tmp_path,
+    never=(),
+    late=(),
+    found=(),
+    hang=False,
+    refused=(),
+    silent=(),
+    retry_wait=0,
+    servfail_late=(),
+    servfail_one=(),
+    servfail_any=(),
+    servfail_twice=(),
+):
     tools = tmp_path / "tools"
     tools.mkdir(exist_ok=True)
     (tools / "plan.json").write_text(
-        json.dumps({"never": list(never), "late": list(late), "found": list(found), "hang": hang, "refused": list(refused),
-                    "silent": [f".{zone}" for zone in silent], "retry_wait": retry_wait,
-                    "servfail_late": list(servfail_late), "servfail_one": list(servfail_one),
-                    "servfail_any": list(servfail_any), "servfail_twice": list(servfail_twice)})
+        json.dumps(
+            {
+                "never": list(never),
+                "late": list(late),
+                "found": list(found),
+                "hang": hang,
+                "refused": list(refused),
+                "silent": [f".{zone}" for zone in silent],
+                "retry_wait": retry_wait,
+                "servfail_late": list(servfail_late),
+                "servfail_one": list(servfail_one),
+                "servfail_any": list(servfail_any),
+                "servfail_twice": list(servfail_twice),
+            }
+        )
     )
     binary = tools / "massdns"
     binary.write_text(FAKE_MASSDNS)
@@ -82,7 +107,7 @@ def install_fake_massdns(scan, tmp_path, never=(), late=(), found=(), hang=False
     return tools / "asked.log"
 
 
-def dnsbrute_scan(bbot_scanner, tmp_path, coverage, resume=None):
+def dnsbrute_scan(bbot_scanner, tmp_path, coverage, resume=None, max_candidates=0):
     words = tmp_path / "words.txt"
     words.write_text("\n".join(f"w{i}" for i in range(10)))
     config = {"wordlist": str(words), "dns_batch_size": 10, "coverage_file": str(coverage)}
@@ -93,7 +118,7 @@ def dnsbrute_scan(bbot_scanner, tmp_path, coverage, resume=None):
         modules=["dnsbrute"],
         config={
             "deps": {"behavior": "disable"},
-            "dns": {"brute_max_candidates": 0, "brute_max_runtime": 60},
+            "dns": {"brute_max_candidates": max_candidates, "brute_max_runtime": 60},
             "modules": {"dnsbrute": config},
         },
     )
@@ -119,11 +144,13 @@ async def test_words_without_a_dns_answer_are_never_counted_as_checked(bbot_scan
     first = json.loads(coverage.read_text())
     # w3 never got an answer: coverage stops right before it although later words were asked.
     assert first["parents"]["example.com"] == [3, 10, False]
+    assert first["sparse"]["example.com"] == {"frontier": 10, "holes": [3]}
+    assert first["sparse_overflow"] == []
     assert first["resolver"]["unanswered_queries"] == 2  # w3 for A and AAAA
     assert first["resolver"]["transport_retry_failures"] == 2
     assert first["resolver"]["transport_unretried"] == 0
 
-    # A resumed run asks again from the first unanswered word and, once answered, covers the rest.
+    # A resumed run retries only the unanswered word; answered suffix is not repeated.
     second_coverage = tmp_path / "second.json"
     resumed = dnsbrute_scan(bbot_scanner, tmp_path, second_coverage, resume=coverage)
     asked = install_fake_massdns(resumed, tmp_path)
@@ -131,10 +158,11 @@ async def test_words_without_a_dns_answer_are_never_counted_as_checked(bbot_scan
     await run_scan(resumed)
     wordlist = {f"w{i}.example.com" for i in range(10)}
     words = {line.split()[0] for line in asked.read_text().splitlines()} & wordlist
-    assert words == {f"w{i}.example.com" for i in range(3, 10)}
+    assert words == {"w3.example.com"}
     final = json.loads(second_coverage.read_text())
     # w5.example.com, a parent the first run found, is continued too although this run never finds it again.
     assert final["parents"] == {"example.com": [10, 10, False], "w5.example.com": [10, 10, False]}
+    assert final["sparse"]["example.com"] == {"frontier": 10, "holes": []}
     assert final["resolver"]["unanswered_queries"] == 0
 
 
@@ -147,6 +175,43 @@ async def test_batches_answered_on_some_pass_advance_coverage_fully(bbot_scanner
     assert result["parents"]["example.com"] == [10, 10, False]
     assert result["resolver"]["unanswered_queries"] == 0
     assert result["resolver"]["transport_failures"] == 4  # w5 and w8, A and AAAA, first pass only
+
+
+async def test_persistent_early_failure_does_not_starve_later_words(bbot_scanner, tmp_path):
+    first_path = tmp_path / "first.json"
+    first = dnsbrute_scan(bbot_scanner, tmp_path, first_path, max_candidates=12)
+    install_fake_massdns(first, tmp_path, never=["w1.example.com"])
+    await run_scan(first)
+    first_receipt = json.loads(first_path.read_text())
+    assert first_receipt["parents"]["example.com"][0] == 1
+    assert first_receipt["sparse"]["example.com"] == {"frontier": 6, "holes": [1]}
+
+    second_path = tmp_path / "second.json"
+    second = dnsbrute_scan(bbot_scanner, tmp_path, second_path, resume=first_path)
+    asked = install_fake_massdns(second, tmp_path, never=["w1.example.com"])
+    asked.unlink(missing_ok=True)
+    await run_scan(second)
+    second_receipt = json.loads(second_path.read_text())
+    assert second_receipt["parents"]["example.com"][0] == 1
+    assert second_receipt["sparse"]["example.com"] == {"frontier": 10, "holes": [1]}
+    words = {line.split()[0] for line in asked.read_text().splitlines()}
+    assert {f"w{i}.example.com" for i in [1, 6, 7, 8, 9]}.issubset(words)
+    assert not {f"w{i}.example.com" for i in [0, 2, 3, 4, 5]} & words
+
+
+async def test_legacy_receipt_resumes_from_strict_offset(bbot_scanner, tmp_path):
+    receipt = tmp_path / "legacy.json"
+    output = tmp_path / "output.json"
+    scan = dnsbrute_scan(bbot_scanner, tmp_path, output, resume=receipt)
+    ordered = [f"w{i}" for i in range(10)]
+    digest = hashlib.sha256("\n".join(ordered).encode()).hexdigest()
+    receipt.write_text(json.dumps({"wordlist_sha256": digest, "parents": {"example.com": [4, 10, False]}}))
+    asked = install_fake_massdns(scan, tmp_path)
+    await run_scan(scan)
+    observed = {line.split()[0] for line in asked.read_text().splitlines()}
+    assert {f"w{i}.example.com" for i in range(4, 10)}.issubset(observed)
+    assert not {f"w{i}.example.com" for i in range(4)} & observed
+    assert json.loads(output.read_text())["sparse"]["example.com"] == {"frontier": 10, "holes": []}
 
 
 async def test_a_hung_massdns_is_killed_and_its_unfinished_names_stay_unanswered(bbot_scanner, tmp_path):
@@ -232,6 +297,7 @@ async def test_two_resolver_servfail_does_not_advance_resumable_coverage(bbot_sc
     result = json.loads(coverage.read_text())
     # Other names in the batch can be queried, but the safe resume offset stops at the failure.
     assert result["parents"]["example.com"] == [3, 10, False]
+    assert result["sparse"]["example.com"] == {"frontier": 10, "holes": [3]}
     assert result["resolver"]["servfail_consistent"] == 2  # A and AAAA
 
 
@@ -328,14 +394,26 @@ async def test_other_parents_are_queried_while_a_parent_waits_out_its_retries(bb
             "deps": {"behavior": "disable"},
             # One massdns slot, one parent per batch: only the scheduling can overlap their work.
             "dns": {"brute_max_candidates": 0, "brute_max_runtime": 60, "brute_parallel_batches": 1},
-            "modules": {"dnsbrute": {"wordlist": str(words), "dns_batch_size": 5, "max_batch_parents": 1,
-                                     "coverage_file": str(coverage), "resume_file": str(resume),
-                                     "resume_only": True}},
+            "modules": {
+                "dnsbrute": {
+                    "wordlist": str(words),
+                    "dns_batch_size": 5,
+                    "max_batch_parents": 1,
+                    "coverage_file": str(coverage),
+                    "resume_file": str(resume),
+                    "resume_only": True,
+                }
+            },
         },
     )
     install_fake_massdns(scan, tmp_path, never=["w1.example.com"], found=["w2.other.example.com"], retry_wait=1)
-    await scan.helpers._mock_dns({"example.com": {"A": ["192.0.2.10"]}, "other.example.com": {"A": ["192.0.2.11"]},
-                                  "w2.other.example.com": {"A": ["192.0.2.7"]}})
+    await scan.helpers._mock_dns(
+        {
+            "example.com": {"A": ["192.0.2.10"]},
+            "other.example.com": {"A": ["192.0.2.11"]},
+            "w2.other.example.com": {"A": ["192.0.2.7"]},
+        }
+    )
     events = await asyncio.wait_for(_collect(scan), 60)
     runs = massdns_runs(tmp_path)
     waits = [run for run in runs if run["retry"] and "w1.example.com" in run["names"]]
