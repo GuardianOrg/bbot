@@ -133,8 +133,8 @@ class DNSBrute:
         # SERVFAIL). Timeouts name no resolver.
         self.resolver_answers = Counter()
         self.resolver_failures = Counter()
-        # Names whose every pass ended in SERVFAIL from at least two different resolvers: a broken zone (a lame
-        # delegation answers SERVFAIL everywhere), not load, so they count as checked instead of stalling coverage.
+        # Names still unanswered after SERVFAIL from at least two different resolvers. This is diagnostic only:
+        # independent recursive resolvers can both fail under load, and SERVFAIL never proves a name absent.
         self.servfail_consistent = 0
         self.started = None
         self._resolver_lock = asyncio.Lock()
@@ -514,7 +514,6 @@ class DNSBrute:
         await self._retry_passes(module, command, retry_names, answered, retried, output, resolvers, timeout,
                                  started, servfails)
         consistent = [name for name in subdomains if name not in answered and len(servfails.get(name, ())) >= 2]
-        answered.update(consistent)
         self.servfail_consistent += len(consistent)
         unanswered = [name for name in subdomains if name not in answered]
         failed = set(failures)
@@ -548,8 +547,8 @@ class DNSBrute:
         """Retry unanswered names in bounded passes, each with half the concurrency (at least
         ``RETRY_MIN_PER_RESOLVER`` per resolver) and twice massdns' wait between tries of the previous one. Only REFUSED
         is retried inside massdns; a name still REFUSED or SERVFAIL after the last pass stays unanswered, so a
-        throttled resolver never marks a word as checked, unless two different resolvers answered it SERVFAIL (a
-        broken zone). Zones that fail every name stop as silent domains. Returns the names still unanswered."""
+        throttled resolver never marks a word as checked. Zones that fail every name stop as silent domains. Returns
+        the names still unanswered."""
         floor = min(RETRY_MIN_PER_RESOLVER, self.max_per_resolver_threads)
         for retry_pass in range(1, self.transport_retry_passes + 1):
             if not retry_names:
@@ -568,9 +567,7 @@ class DNSBrute:
             retried.update(retry_names)
             self._read_massdns_pass(retry_output, set(retry_names), answered, first=False, servfails=servfails)
             output.extend(retry_output)
-            # Two resolvers answering SERVFAIL is the zone failing the name, not load: more passes cannot change it.
-            retry_names = [name for name in retry_names
-                           if name not in answered and len((servfails or {}).get(name, ())) < 2]
+            retry_names = [name for name in retry_names if name not in answered]
             if not retry_output and not stalled:
                 self.log.warning("massdns transport retry produced no output; its names stay unanswered")
                 break
