@@ -13,7 +13,8 @@ from ..bbot_fixtures import *
 # takes "retry_wait" seconds, as massdns waiting out its retry interval does. Each run is logged to runs.log.
 # "servfail_late" names get SERVFAIL on the first pass and an answer on a retry, as from a throttled resolver;
 # "servfail_one" ones get SERVFAIL from the same resolver on every pass, "servfail_any" ones from whichever
-# resolver is asked (the first pass and the retries go to different ones), as from a broken zone.
+# resolver is asked (the first pass and the retries go to different ones), as can happen under shared pressure.
+# "servfail_twice" names fail on two resolvers and answer on the second retry.
 FAKE_MASSDNS = """#!/usr/bin/env python3
 import json, sys, time
 from pathlib import Path
@@ -40,12 +41,13 @@ for name in names:
             print(json.dumps({"name": name + ".", "type": rdtype, "error": "TIMEOUT"}), flush=True)
     elif name in plan["servfail_late"] and not retry or name in plan["servfail_one"]:
         print(json.dumps({"name": name + ".", "status": "SERVFAIL", "data": {}, "resolver": "198.51.100.53:53"}), flush=True)
-    elif name in plan["servfail_any"]:
+    elif name in plan["servfail_any"] or (name in plan["servfail_twice"] and
+                                             (not retry or int(args[args.index("-i") + 1]) <= 1000)):
         resolver = "203.0.113.53:53" if retry else "198.51.100.53:53"
         print(json.dumps({"name": name + ".", "status": "SERVFAIL", "data": {}, "resolver": resolver}), flush=True)
     elif name in plan["refused"]:
         print(json.dumps({"name": name + ".", "status": "REFUSED", "data": {}, "resolver": "198.51.100.53:53"}), flush=True)
-    elif name in plan["late"] or name in plan["found"] or name in plan["servfail_late"]:
+    elif name in plan["late"] or name in plan["found"] or name in plan["servfail_late"] or name in plan["servfail_twice"]:
         print(json.dumps(answer(name, "192.0.2.7")), flush=True)
     else:
         print(json.dumps({"name": name + ".", "status": "NXDOMAIN", "data": {}, "resolver": "192.0.2.53:53"}), flush=True)
@@ -61,14 +63,14 @@ with open(here / "runs.log", "a") as log:
 
 
 def install_fake_massdns(scan, tmp_path, never=(), late=(), found=(), hang=False, refused=(), silent=(), retry_wait=0,
-                         servfail_late=(), servfail_one=(), servfail_any=()):
+                         servfail_late=(), servfail_one=(), servfail_any=(), servfail_twice=()):
     tools = tmp_path / "tools"
     tools.mkdir(exist_ok=True)
     (tools / "plan.json").write_text(
         json.dumps({"never": list(never), "late": list(late), "found": list(found), "hang": hang, "refused": list(refused),
                     "silent": [f".{zone}" for zone in silent], "retry_wait": retry_wait,
                     "servfail_late": list(servfail_late), "servfail_one": list(servfail_one),
-                    "servfail_any": list(servfail_any)})
+                    "servfail_any": list(servfail_any), "servfail_twice": list(servfail_twice)})
     )
     binary = tools / "massdns"
     binary.write_text(FAKE_MASSDNS)
@@ -199,18 +201,38 @@ async def test_servfail_from_a_single_resolver_never_counts_as_checked(bbot_scan
     assert helper.resolver_metrics()["servfail_consistent"] == 0
 
 
-async def test_servfail_from_two_resolvers_is_a_broken_name_and_counts_as_checked(bbot_scanner, tmp_path):
+async def test_servfail_from_two_resolvers_stays_unanswered_after_bounded_retries(bbot_scanner, tmp_path):
     scan = bbot_scanner("example.com")
     helper = scan.helpers.dns.brute
     install_fake_massdns(scan, tmp_path, servfail_any=["broken.example.com"])
     module = SimpleNamespace(name="dnsbrute", run_process_live=scan.helpers.run_live)
     assert await helper(module, "example.com", ["api", "broken"], type="A") == []
-    # Two resolvers agree the zone fails it: retrying again would never get another answer.
-    assert ("broken.example.com", "A") not in helper.unanswered
+    # Two recursive failures do not prove absence; a later resolver might still return the name.
+    assert ("broken.example.com", "A") in helper.unanswered
     assert helper.resolver_metrics()["servfail_consistent"] == 1
     runs = massdns_runs(tmp_path)
-    # It stops after the first retry that confirms it instead of using every retry pass.
-    assert [run["retry"] for run in runs] == [False, True]
+    assert [run["retry"] for run in runs] == [False, True, True, True]
+
+
+async def test_second_retry_can_find_name_after_two_resolvers_servfail(bbot_scanner, tmp_path):
+    scan = bbot_scanner("example.com")
+    helper = scan.helpers.dns.brute
+    install_fake_massdns(scan, tmp_path, servfail_twice=["api.example.com"])
+    module = SimpleNamespace(name="dnsbrute", run_process_live=scan.helpers.run_live)
+    assert await helper(module, "example.com", ["api"], type="A") == ["api.example.com"]
+    assert ("api.example.com", "A") not in helper.unanswered
+    assert [run["retry"] for run in massdns_runs(tmp_path)] == [False, True, True]
+
+
+async def test_two_resolver_servfail_does_not_advance_resumable_coverage(bbot_scanner, tmp_path):
+    coverage = tmp_path / "coverage.json"
+    scan = dnsbrute_scan(bbot_scanner, tmp_path, coverage)
+    install_fake_massdns(scan, tmp_path, servfail_any=["w3.example.com"])
+    await run_scan(scan)
+    result = json.loads(coverage.read_text())
+    # Other names in the batch can be queried, but the safe resume offset stops at the failure.
+    assert result["parents"]["example.com"] == [3, 10, False]
+    assert result["resolver"]["servfail_consistent"] == 2  # A and AAAA
 
 
 async def test_servfail_pressure_cuts_concurrency(bbot_scanner, tmp_path):

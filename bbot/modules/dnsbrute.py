@@ -415,5 +415,12 @@ class dnsbrute(subdomain_enum):
                       f"wildcard-limited parents {len(self.queue.limited)}")
         helper = self.helpers.dns.brute
         self.info(
-            f"DNS resolver metrics: {len(helper.resolver_pool.selected)} validated, {helper.resolver_pool.confirmations} confirmations, {helper.resolver_pool.rejected} rejected names, {helper.transport_failures} initial transport errors, {helper.transport_retries} bounded retries, {helper.transport_retry_failures} errors after retry, {helper.transport_unretried} not retried before deadline, {helper.unanswered_queries} left unanswered, {helper.per_resolver_threads} slots/resolver/process, {helper.concurrency_cuts} concurrency cuts, {helper.concurrency_raises} raises, {helper.response_status['SERVFAIL']} SERVFAIL, {helper.response_status['REFUSED']} REFUSED"
+            f"DNS resolver metrics: {len(helper.resolver_pool.selected)} validated, "
+            f"{helper.resolver_pool.confirmations} confirmations, {helper.resolver_pool.rejected} rejected names, "
+            f"{helper.transport_failures} initial transport errors, {helper.transport_retries} bounded retries, "
+            f"{helper.transport_retry_failures} errors after retry, {helper.transport_unretried} not retried before deadline, "
+            f"{helper.unanswered_queries} left unanswered, {helper.servfail_consistent} names failed by multiple resolvers, "
+            f"{helper.per_resolver_threads} slots/resolver/process, {helper.concurrency_cuts} concurrency cuts, "
+            f"{helper.concurrency_raises} raises, {helper.response_status['SERVFAIL']} SERVFAIL, "
+            f"{helper.response_status['REFUSED']} REFUSED"
         )
