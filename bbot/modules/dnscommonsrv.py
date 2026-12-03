@@ -27,7 +27,7 @@ class dnscommonsrv(subdomain_enum):
     async def handle_event(self, event):
         query = self.make_query(event)
         self.verbose(f'Brute-forcing {self.num_srvs:,} SRV records for "{query}"')
-        async for hostname, answer, rdtype in self.helpers.dns.brute._massdns(self, query, common_srvs, rdtype="SRV"):
+        async for hostname, answer, rdtype in self.helpers.dns.brute.lookup(self, query, common_srvs, rdtype="SRV"):
             if rdtype != "SRV":
                 continue
 
