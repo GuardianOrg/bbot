@@ -177,3 +177,21 @@ def test_sparse_scan_wide_cap_and_wildcard_retry_do_not_infer_answers():
     queue.complete(reservation, unanswered=[0])
     assert queue.sparse_overflow == {"overflow.example.com"}
     assert queue.frontiers["overflow.example.com"] == 0
+
+
+def test_unsubmitted_or_wildcard_limited_hole_stays_unanswered():
+    unsubmitted = DNSBruteQueue(10)
+    unsubmitted.add("example.com", object(), frontier=5, holes=[1])
+    reservation = unsubmitted.reserve(10, 1)[0]
+    unsubmitted.complete(reservation, checked=0)
+    assert unsubmitted.holes["example.com"] == {1}
+    assert unsubmitted.covered["example.com"] == 1
+    assert unsubmitted.frontiers["example.com"] == 5
+
+    wildcard = DNSBruteQueue(10)
+    wildcard.add("example.com", object(), frontier=5, holes=[1])
+    reservation = wildcard.reserve(10, 1)[0]
+    wildcard.complete(reservation, checked=1, limited=True)
+    assert wildcard.holes["example.com"] == {1}
+    assert wildcard.covered["example.com"] == 1
+    assert wildcard.frontiers["example.com"] == 5

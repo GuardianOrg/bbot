@@ -133,6 +133,9 @@ class dnsbrute(subdomain_enum):
             self.resume_matched = resume.get("wordlist_sha256") == self.wordlist_sha256
             if self.resume_matched and resume.get("sparse_overflow"):
                 return False, "dnsbrute resume receipt has sparse overflow"
+            sparse_parents = resume.get("sparse", {})
+            if self.resume_matched and not isinstance(sparse_parents, dict):
+                return False, "dnsbrute resume receipt has invalid sparse parent map"
             total_holes = 0
             for parent, entry in (resume.get("parents") or {}).items():
                 offset, limit = (list(entry) + [None])[:2]
@@ -141,9 +144,9 @@ class dnsbrute(subdomain_enum):
                     int(offset) if self.resume_matched else 0,
                     int(limit) if limit else None,
                 )
-                if self.resume_matched and parent in (resume.get("sparse") or {}):
-                    sparse = resume["sparse"][parent]
+                if self.resume_matched and parent in sparse_parents:
                     try:
+                        sparse = sparse_parents[parent]
                         frontier, holes = sparse["frontier"], sparse["holes"]
                         if (
                             type(frontier) is not int

@@ -87,6 +87,22 @@ async def test_a_changed_wordlist_restarts_resumed_parents_from_the_first_word(b
     assert {host for host, _ in asked} == {f"w{i}.example.com" for i in range(12)}
 
 
+async def test_malformed_sparse_resume_map_fails_setup_cleanly(bbot_scanner, tmp_path):
+    words = tmp_path / "words.txt"
+    words.write_text("\n".join(f"w{i}" for i in range(10)))
+    resume = tmp_path / "resume.json"
+    resume.write_text(json.dumps({
+        "wordlist_sha256": _sha(10),
+        "parents": {"example.com": [1, 10, False]},
+        "sparse": ["example.com"],
+    }))
+    scan = _scan(bbot_scanner, ["example.com"], words, {"resume_file": str(resume), "resume_only": True})
+    await scan.load_modules()
+    module = scan.modules["dnsbrute"]
+    module.subdomain_file = str(words)
+    assert await module.setup() == (False, "dnsbrute resume receipt has invalid sparse parent map")
+
+
 async def test_resolver_refusals_cut_concurrency_and_are_counted(bbot_scanner):
     scan = bbot_scanner("example.com")
     helper = scan.helpers.dns.brute
