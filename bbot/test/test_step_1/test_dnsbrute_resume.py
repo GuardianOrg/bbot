@@ -166,3 +166,32 @@ async def test_a_resumed_parent_without_records_is_brute_forced_unless_nxdomain(
         e.data for e in events if e.type == "DNS_NAME" and str(e.module) == "dnsbrute"}
     assert result["parents"] == {"internal.example.com": [10, 10, False]}
     assert result["skipped_parents"] == {"gone.example.com": "NXDOMAIN: nothing exists beneath it"}
+
+
+async def test_a_parent_found_while_the_scan_finishes_is_brute_forced_before_the_budget_ends(bbot_scanner, tmp_path):
+    # Every other module is idle, so BBOT is already finishing while dnsbrute still has budget. A subdomain the
+    # brute force finds then must still be queued as a parent, not wait behind finish() until the budget is gone.
+    words = tmp_path / "words.txt"
+    words.write_text("\n".join(f"w{i}" for i in range(400)))
+    coverage = tmp_path / "coverage.json"
+    scan = _scan(bbot_scanner, ["example.com"], words, {"coverage_file": str(coverage)},
+                 dns_config={"brute_max_runtime": 4})
+    await scan.helpers._mock_dns({"example.com": {"A": ["192.0.2.10"]}, "w1.example.com": {"A": ["192.0.2.7"]}})
+    helper = scan.helpers.dns.brute
+    helper.parent_helper.dns.is_wildcard_domain = AsyncMock(return_value={})
+    asked = []
+
+    async def massdns(module, domain, prefixes, rdtype, timeout=None):
+        await asyncio.sleep(0.2)
+        for prefix in prefixes:
+            asked.append(f"{prefix}.{domain}")
+            if rdtype == "A" and f"{prefix}.{domain}" == "w1.example.com":
+                yield "w1.example.com", "192.0.2.7", "A"
+
+    helper._massdns = massdns
+    await asyncio.wait_for(_collect(scan), 30)
+    # The root parent alone needs far longer than the budget, so the run ends on the deadline.
+    final = json.loads(coverage.read_text())
+    assert final["parents"]["example.com"][0] < 400
+    assert "w1.example.com" in final["parents"]
+    assert any(name.endswith(".w1.example.com") for name in asked)
